@@ -532,36 +532,83 @@ def adult_section(by_source, seen, top):
     return out
 
 
+SECTIONS = [
+    ("GitHub: new and trending repos", ("GitHub", "GitHub Trending"),
+     "Open-source projects developers are starring right now."),
+    ("Hacker News: Show HN launches", ("Show HN",),
+     "Things people built and shared with other developers."),
+    ("AI vendor updates", ("Vendor",),
+     "New releases and posts from Anthropic, OpenAI and Google."),
+    ("Hugging Face: trending models", ("Hugging Face",),
+     "Open AI models people are downloading and trying this week."),
+    ("Reddit: r/LocalLLaMA", ("r/LocalLLaMA",),
+     "What people running AI models themselves are talking about."),
+    ("Research: arXiv", ("arXiv",),
+     "New AI and software engineering papers."),
+]
+
+
+def short(text, limit=220):
+    text = " ".join(text.split())
+    if len(text) <= limit:
+        return text
+    return text[:limit].rsplit(" ", 1)[0].rstrip(".,;:") + "..."
+
+
 def render(items, errors, adult=()):
     today = datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime("%d %b %Y")
-    lines = [f"## Dev Trend Radar - {today}", ""]
+    lines = [f"# Dev Trend Radar - {today}", ""]
     if not items:
-        lines.append("_No new items today._")
-    for n, it in enumerate(items, 1):
-        lines.append(f"### {n}. [{it['title']}]({it['url']})")
-        src = it["source"]
-        if it.get("hn_url") and it["hn_url"] != it["url"]:
-            src = f"[{src}]({it['hn_url']})"
-        lines.append(f"**{src}** - {it['meta']}")
-        if it["desc"]:
-            lines.append(f"> {it['desc']}")
+        lines += ["_No new items today._", ""]
+
+    groups = []
+    for heading, sources, blurb in SECTIONS:
+        group = [it for it in items if it["source"] in sources]
+        if group:
+            groups.append((heading, blurb, group))
+    ordered = [it for _, _, g in groups for it in g]
+
+    if ordered:
+        lines.append(f"**Today's {len(ordered)} picks at a glance**")
         lines.append("")
-        lines.append(f"**Gap to build:** {it['gap']}")
+        lines.append("| # | Pick | Source |")
+        lines.append("|---|---|---|")
+        for n, it in enumerate(ordered, 1):
+            title = it["title"].replace("|", "/")
+            lines.append(f"| {n} | [{short(title, 70)}]({it['url']}) | {it['source']} |")
         lines.append("")
+
+    n = 0
+    for heading, blurb, group in groups:
+        lines += ["---", "", f"## {heading}", f"_{blurb}_", ""]
+        for it in group:
+            n += 1
+            lines.append(f"### {n}. [{it['title']}]({it['url']})")
+            meta = it["meta"]
+            if it.get("hn_url") and it["hn_url"] != it["url"]:
+                meta += f" ([discussion]({it['hn_url']}))"
+            lines.append(f"<sub>{meta}</sub>")
+            lines.append("")
+            if it["desc"]:
+                lines.append(short(it["desc"]))
+                lines.append("")
+            lines.append(f"> **Gap to build:** {it['gap']}")
+            lines.append("")
+
     if adult:
-        lines.append("---")
-        lines.append("### Also trending: adult content (not in the top 10)")
+        lines += ["---", "", "## Also trending: adult content",
+                  "_Not part of the picks above. Listed only so nothing is hidden._", ""]
         for it in adult:
-            lines.append(f"- [{it['title']}]({it['url']}) - {it['source']}, {it['meta']}")
+            lines.append(f"- [{it['title']}]({it['url']}) <sub>{it['source']}, {it['meta']}</sub>")
         lines.append("")
+
+    lines += ["---", ""]
     if errors:
-        lines.append("---")
-        lines.append("Sources not included today:")
+        lines.append("**Sources not included today**")
         lines += [f"- {e}" for e in errors]
-    lines.append("")
-    lines.append(f"_{notes_status(len(items))}_")
-    lines.append("")
-    lines.append("_Goal: pick one gap, ship something small within 48 hours._")
+        lines.append("")
+    lines.append(f"<sub>{notes_status(len(items))} "
+                 "Goal: pick one gap, ship something small within 48 hours.</sub>")
     return "\n".join(lines) + "\n"
 
 

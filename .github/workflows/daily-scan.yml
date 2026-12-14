@@ -1,0 +1,40 @@
+name: Daily Trend Scan
+
+on:
+  schedule:
+    - cron: "30 3 * * *"   # 03:30 UTC = 09:00 IST
+  workflow_dispatch:
+
+# Explicit token scope so the job can open Issues.
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run scan
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: python scripts/scan.py --out issue.md
+
+      - name: Open issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh label create trend-radar --color 0E8A16 --description "Daily dev trend radar" --force
+          gh issue create \
+            --title "Trend Radar: $(TZ=Asia/Kolkata date +%Y-%m-%d)" \
+            --body-file issue.md \
+            --label trend-radar

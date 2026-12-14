@@ -192,15 +192,37 @@ def claude_gap(item):
     return text.strip() or None
 
 
+# AI notes are used only while the key works. A missing key, or a key the API
+# rejects (invalid, revoked, no credit), switches to the generic line for the
+# rest of the run; the Issue footer says which mode was used.
+ai = {"enabled": bool(ANTHROPIC_API_KEY), "used": 0,
+      "reason": "" if ANTHROPIC_API_KEY else "no ANTHROPIC_API_KEY secret set"}
+
+
 def gap_for(item):
-    if ANTHROPIC_API_KEY:
+    if ai["enabled"]:
         try:
             note = claude_gap(item)
             if note:
+                ai["used"] += 1
                 return note
+        except requests.HTTPError as e:
+            code = e.response.status_code
+            print(f"warn: Claude call failed for {item['title']}: HTTP {code}", file=sys.stderr)
+            if code in (400, 401, 403):   # bad key, no credit, or no access: stop trying
+                ai["enabled"] = False
+                ai["reason"] = f"API key rejected, HTTP {code}"
         except requests.RequestException as e:
             print(f"warn: Claude call failed for {item['title']}: {e}", file=sys.stderr)
     return GENERIC_GAP
+
+
+def notes_status(total):
+    if ai["used"] == total and total:
+        return f"Gap notes: AI-written ({CLAUDE_MODEL})."
+    if ai["used"]:
+        return f"Gap notes: AI-written for {ai['used']} of {total}; generic for the rest."
+    return f"Gap notes: generic ({ai['reason'] or 'AI call failed'})."
 
 
 # ---------------------------------------------------------------- output
@@ -224,6 +246,8 @@ def render(items, errors):
     if errors:
         lines.append("---")
         lines.append("Source errors: " + "; ".join(errors))
+    lines.append("")
+    lines.append(f"_{notes_status(len(items))}_")
     lines.append("")
     lines.append("_Goal: pick one gap, ship something small within 48 hours._")
     return "\n".join(lines) + "\n"

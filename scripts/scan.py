@@ -56,8 +56,10 @@ REPO = os.environ.get("GITHUB_REPOSITORY", "")
 REDDIT_ID = os.environ.get("REDDIT_CLIENT_ID", "")
 REDDIT_SECRET = os.environ.get("REDDIT_CLIENT_SECRET", "")
 UA = {"User-Agent": "dev-trend-radar/1.0"}
-# Repo names to leave out: curated lists, interview prep, adult content
-SKIP_REPOS = re.compile(r"awesome|interview|roadmap|leetcode|hentai|porn|nsfw|xxx", re.I)
+# Repo names to leave out: curated lists and interview prep
+SKIP_REPOS = re.compile(r"awesome|interview|roadmap|leetcode", re.I)
+# Adult-content repos stay out of the top 10 and get their own section
+ADULT_REPOS = re.compile(r"hentai|porn|nsfw|xxx|r18|onlyfans", re.I)
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 CLAUDE_MODEL = "claude-opus-5-5"
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
@@ -104,6 +106,7 @@ def fetch_github():
             "meta": f"{stars} stars in {age_days:.1f} days"
                     + (f", {repo['language']}" if repo.get("language") else ""),
             "score": stars / age_days,   # stars per day
+            "adult": bool(ADULT_REPOS.search(name)),
         })
     items.sort(key=lambda x: x["score"], reverse=True)
     return items
@@ -158,6 +161,7 @@ def fetch_github_trending():
             "desc": unescape(re.sub(r"<[^>]+>", "", desc.group(1))).strip() if desc else "",
             "meta": f"{stars} stars today" + (f", {lang.group(1).strip()}" if lang else ""),
             "score": stars,
+            "adult": bool(ADULT_REPOS.search(name.group(1))),
         })
     if not items:
         raise ValueError("trending page layout changed, no repos parsed")
@@ -354,6 +358,8 @@ def pick(by_source, seen):
     for name, items in by_source.items():
         fresh[name] = []
         for it in items:
+            if it.get("adult"):
+                continue
             keys = {it["url"], it.get("hn_url")} - {None}
             if keys & taken:
                 continue
@@ -486,7 +492,19 @@ def notes_status(total):
 
 # ---------------------------------------------------------------- output
 
-def render(items, errors):
+def adult_section(by_source, seen, top):
+    """Adult-content repos, kept apart from the top 10 and without gap notes."""
+    taken = set(seen) | {it["url"] for it in top}
+    out = []
+    for items in by_source.values():
+        for it in items:
+            if it.get("adult") and it["url"] not in taken:
+                taken.add(it["url"])
+                out.append(it)
+    return out
+
+
+def render(items, errors, adult=()):
     today = datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime("%d %b %Y")
     lines = [f"## Dev Trend Radar - {today}", ""]
     if not items:
@@ -501,6 +519,12 @@ def render(items, errors):
             lines.append(f"> {it['desc']}")
         lines.append("")
         lines.append(f"**Gap to build:** {it['gap']}")
+        lines.append("")
+    if adult:
+        lines.append("---")
+        lines.append("### Also trending: adult content (not in the top 10)")
+        for it in adult:
+            lines.append(f"- [{it['title']}]({it['url']}) - {it['source']}, {it['meta']}")
         lines.append("")
     if errors:
         lines.append("---")
@@ -529,11 +553,13 @@ def main():
         print("error: every source failed: " + "; ".join(errors), file=sys.stderr)
         sys.exit(1)
 
-    items = pick(by_source, already_reported())
+    seen = already_reported()
+    items = pick(by_source, seen)
+    adult = adult_section(by_source, seen, items)
     for it in items:
         it["gap"] = gap_for(it)
 
-    body = render(items, errors)
+    body = render(items, errors, adult)
     if args.out:
         with open(args.out, "w", encoding="utf-8") as f:
             f.write(body)

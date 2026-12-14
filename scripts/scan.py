@@ -1,16 +1,24 @@
 """Daily dev trend radar.
 
-Pulls two signals:
-  1. Brand-new GitHub repos (created in the last 7 days) already gaining stars
-  2. Recent "Show HN" launches with traction
+Sources (each one is optional; a failing source is listed at the bottom):
+  1. GitHub new repos   created in the last 7 days, ranked by stars per day
+  2. GitHub Trending    today's trending page, ranked by stars today
+  3. Show HN            launches from the last 48 hours with 20+ points
+  4. Vendor updates     OpenAI and Google blog feeds, plus releases of the
+                        Anthropic SDK, Claude Code, MCP spec, OpenAI SDK and
+                        Gemini CLI (last 7 days, not yet reported)
+  5. arXiv              today's cs.AI + cs.SE listing, filtered for dev topics
+  6. r/LocalLLaMA       top posts of the day (needs REDDIT_CLIENT_ID and
+                        REDDIT_CLIENT_SECRET; Reddit blocks anonymous access)
 
-Picks the top 5, writes a "gap to build" note for each, and writes a
+Picks the top 10, writes a "gap to build" note for each, and writes a
 Markdown issue body. The GitHub Action turns that body into an Issue.
 
 Env vars:
   GITHUB_TOKEN        optional locally, set automatically in Actions
   GITHUB_REPOSITORY   set automatically in Actions; used to skip items
                       already reported in earlier radar issues
+  REDDIT_CLIENT_ID    optional; with REDDIT_CLIENT_SECRET enables r/LocalLLaMA
   ANTHROPIC_API_KEY   optional; AI gap notes via Claude
   OPENAI_API_KEY      optional; AI gap notes via OpenAI (used if no Anthropic key)
                       with neither key, gap notes use a generic line
@@ -25,19 +33,31 @@ import os
 import re
 import sys
 import time
+import xml.etree.ElementTree as ET
+from email.utils import parsedate_to_datetime
+from html import unescape
 from datetime import datetime, timedelta, timezone
 
 import requests
 
-TOP_N = 5
-GH_PICKS = 3            # how many of the 5 come from GitHub (rest from HN)
+TOP_N = 10
+# How many of the 10 each source gets. A source that comes up short (or fails)
+# leaves its slots to the others, in this order.
+QUOTAS = {"GitHub": 2, "GitHub Trending": 2, "Show HN": 2,
+          "Vendor": 2, "r/LocalLLaMA": 1, "arXiv": 1}
 LOOKBACK_DAYS = 7
+NEWS_LOOKBACK_HOURS = 7 * 24   # vendor news; earlier Issues stop repeats
 HN_LOOKBACK_HOURS = 48
 HN_MIN_POINTS = 20
 TIMEOUT = 20
 
 GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "")
 REPO = os.environ.get("GITHUB_REPOSITORY", "")
+REDDIT_ID = os.environ.get("REDDIT_CLIENT_ID", "")
+REDDIT_SECRET = os.environ.get("REDDIT_CLIENT_SECRET", "")
+UA = {"User-Agent": "dev-trend-radar/1.0"}
+# Repo names to leave out: curated lists, interview prep, adult content
+SKIP_REPOS = re.compile(r"awesome|interview|roadmap|leetcode|hentai|porn|nsfw|xxx", re.I)
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 CLAUDE_MODEL = "claude-opus-5-5"
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
@@ -71,7 +91,7 @@ def fetch_github():
     for repo in r.json().get("items", []):
         name = repo["full_name"]
         # Skip curated lists and obvious non-tools
-        if re.search(r"awesome|interview|roadmap|leetcode", name, re.I):
+        if SKIP_REPOS.search(name):
             continue
         created = datetime.fromisoformat(repo["created_at"].replace("Z", "+00:00"))
         age_days = max((datetime.now(timezone.utc) - created).total_seconds() / 86400, 0.5)
@@ -118,6 +138,195 @@ def fetch_show_hn():
     return items
 
 
+def fetch_github_trending():
+    r = requests.get("https://github.com/trending", params={"since": "daily"},
+                     headers=UA, timeout=TIMEOUT)
+    r.raise_for_status()
+    items = []
+    for block in r.text.split('<article class="Box-row')[1:]:
+        name = re.search(r'<h2[^>]*>\s*<a[^>]*href="/([^"]+)"', block)
+        today = re.search(r"([\d,]+) stars today", block)
+        if not (name and today) or SKIP_REPOS.search(name.group(1)):
+            continue
+        desc = re.search(r'<p class="[^"]*">\s*(.*?)\s*</p>', block, re.S)
+        lang = re.search(r'itemprop="programmingLanguage">([^<]+)<', block)
+        stars = int(today.group(1).replace(",", ""))
+        items.append({
+            "source": "GitHub Trending",
+            "title": name.group(1),
+            "url": f"https://github.com/{name.group(1)}",
+            "desc": unescape(re.sub(r"<[^>]+>", "", desc.group(1))).strip() if desc else "",
+            "meta": f"{stars} stars today" + (f", {lang.group(1).strip()}" if lang else ""),
+            "score": stars,
+        })
+    if not items:
+        raise ValueError("trending page layout changed, no repos parsed")
+    items.sort(key=lambda x: x["score"], reverse=True)
+    return items
+
+
+# Day-0 vendor updates: blog feeds plus GitHub release feeds (Anthropic has no
+# blog RSS feed, so its SDK, Claude Code and MCP spec releases stand in).
+VENDOR_FEEDS = [
+    ("OpenAI news", "https://openai.com/news/rss.xml"),
+    ("Google AI blog", "https://blog.google/technology/ai/rss/"),
+    ("Google Developers blog", "https://developers.googleblog.com/feeds/posts/default"),
+    ("Anthropic Python SDK", "https://github.com/anthropics/anthropic-sdk-python/releases.atom"),
+    ("Claude Code", "https://github.com/anthropics/claude-code/releases.atom"),
+    ("MCP spec", "https://github.com/modelcontextprotocol/modelcontextprotocol/releases.atom"),
+    ("OpenAI Python SDK", "https://github.com/openai/openai-python/releases.atom"),
+    ("Gemini CLI", "https://github.com/google-gemini/gemini-cli/releases.atom"),
+]
+ATOM = "{http://www.w3.org/2005/Atom}"
+# Blog posts must look like developer news (models, APIs, SDKs, agents, tools)
+DEV_NEWS = re.compile(r"\b(introducing|launch|API|SDK|model|agent|agents|Codex|coding|"
+                      r"developer|developers|MCP|protocol|open[- ]source|Gemini|GPT|"
+                      r"Claude|CLI|release|tool|tools)\b", re.I)
+PRERELEASE = re.compile(r"nightly|preview|alpha|beta|\brc\b|-rc", re.I)
+
+
+def parse_feed(xml_text):
+    """Yield (title, link, published datetime or None, summary) from RSS or Atom."""
+    root = ET.fromstring(xml_text)
+    for it in root.iter("item"):                       # RSS 2.0
+        when = it.findtext("pubDate")
+        try:
+            when = parsedate_to_datetime(when) if when else None
+        except (TypeError, ValueError):
+            when = None
+        yield (it.findtext("title") or "", it.findtext("link") or "", when,
+               it.findtext("description") or "")
+    for e in root.iter(ATOM + "entry"):                # Atom
+        link = e.find(ATOM + "link")
+        when = e.findtext(ATOM + "updated") or e.findtext(ATOM + "published")
+        try:
+            when = datetime.fromisoformat(when.replace("Z", "+00:00")) if when else None
+        except ValueError:
+            when = None
+        yield (e.findtext(ATOM + "title") or "", link.get("href") if link is not None else "",
+               when, "")
+
+
+def clean(text, limit=200):
+    text = re.sub(r"\s+", " ", unescape(re.sub(r"<[^>]+>", " ", text or ""))).strip()
+    return text[:limit].rsplit(" ", 1)[0] + "..." if len(text) > limit else text
+
+
+def fetch_vendor():
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=NEWS_LOOKBACK_HOURS)
+    items, failed = [], []
+    for name, url in VENDOR_FEEDS:
+        try:
+            r = requests.get(url, headers=UA, timeout=TIMEOUT)
+            r.raise_for_status()
+            entries = list(parse_feed(r.content))
+        except (requests.RequestException, ET.ParseError) as e:
+            failed.append(f"{name} ({e.__class__.__name__})")
+            continue
+        for pos, (title, link, when, summary) in enumerate(entries):
+            if not link:
+                continue
+            if when is None:
+                if pos:                         # undated feed: take its newest post only
+                    break
+            elif when < cutoff:
+                continue
+            if PRERELEASE.search(title):        # nightlies and previews are noise
+                continue
+            if "github.com" not in url and not DEV_NEWS.search(title):
+                continue
+            items.append({
+                "source": "Vendor",
+                "title": f"{name}: {clean(title, 120)}",
+                "url": link,
+                "desc": clean(summary),
+                "meta": when.strftime("%d %b %H:%M UTC") if when else "latest post",
+                # blog posts first (bigger news than point releases), newest first
+                "score": (0 if "github.com" in url else 1, when.timestamp() if when else 0),
+            })
+            if "github.com" in url:
+                break                           # newest release per repo is enough
+    if failed:
+        print("warn: vendor feeds failed: " + ", ".join(failed), file=sys.stderr)
+    if len(failed) == len(VENDOR_FEEDS):
+        raise ValueError("all vendor feeds failed")
+    items.sort(key=lambda x: x["score"], reverse=True)
+    # Best item from each feed first, so one vendor can't take every slot
+    firsts, rest, feeds = [], [], set()
+    for it in items:
+        feed = it["title"].split(":", 1)[0]
+        (rest if feed in feeds else firsts).append(it)
+        feeds.add(feed)
+    return firsts + rest
+
+
+ARXIV_TOPICS = re.compile(r"\b(agent|agentic|code|coding|software|program|LLM|tool|"
+                          r"repository|developer|benchmark|retrieval|MCP)", re.I)
+
+
+def fetch_arxiv():
+    r = requests.get("https://rss.arxiv.org/rss/cs.AI+cs.SE", headers=UA, timeout=TIMEOUT)
+    r.raise_for_status()
+    items = []
+    for title, link, _, summary in parse_feed(r.content):
+        # skip cross-listings and replacements; keep new papers only
+        if "Announce Type: new" not in summary:
+            continue
+        hits = len(ARXIV_TOPICS.findall(title)) * 3 + len(ARXIV_TOPICS.findall(summary))
+        if not hits:
+            continue
+        abstract = summary.split("Abstract:", 1)[-1]
+        items.append({
+            "source": "arXiv",
+            "title": clean(title, 150),
+            "url": link,
+            "desc": clean(abstract),
+            "meta": "new paper, cs.AI / cs.SE",
+            "score": hits,
+        })
+    items.sort(key=lambda x: x["score"], reverse=True)
+    return items
+
+
+def fetch_reddit():
+    if not (REDDIT_ID and REDDIT_SECRET):
+        raise ValueError("skipped, no REDDIT_CLIENT_ID / REDDIT_CLIENT_SECRET secrets")
+    tok = requests.post("https://www.reddit.com/api/v1/access_token",
+                        auth=(REDDIT_ID, REDDIT_SECRET),
+                        data={"grant_type": "client_credentials"},
+                        headers=UA, timeout=TIMEOUT)
+    tok.raise_for_status()
+    r = requests.get("https://oauth.reddit.com/r/LocalLLaMA/top",
+                     params={"t": "day", "limit": 25},
+                     headers={**UA, "Authorization": f"Bearer {tok.json()['access_token']}"},
+                     timeout=TIMEOUT)
+    r.raise_for_status()
+    items = []
+    for child in r.json().get("data", {}).get("children", []):
+        d = child.get("data", {})
+        if d.get("stickied"):
+            continue
+        items.append({
+            "source": "r/LocalLLaMA",
+            "title": d.get("title", ""),
+            "url": "https://www.reddit.com" + d.get("permalink", ""),
+            "desc": clean(d.get("selftext", "")),
+            "meta": f"{d.get('score', 0)} upvotes, {d.get('num_comments', 0)} comments",
+            "score": d.get("score", 0),
+        })
+    return items
+
+
+SOURCES = [
+    ("GitHub", fetch_github),
+    ("GitHub Trending", fetch_github_trending),
+    ("Show HN", fetch_show_hn),
+    ("Vendor", fetch_vendor),
+    ("r/LocalLLaMA", fetch_reddit),
+    ("arXiv", fetch_arxiv),
+]
+
+
 def already_reported():
     """URLs that appeared in earlier radar issues (avoid daily repeats)."""
     if not (REPO and GITHUB_TOKEN):
@@ -139,14 +348,26 @@ def already_reported():
     return seen
 
 
-def pick(gh, hn, seen):
-    gh = [i for i in gh if i["url"] not in seen]
-    hn = [i for i in hn if i["url"] not in seen and i.get("hn_url") not in seen]
-    chosen = gh[:GH_PICKS] + hn[:TOP_N - GH_PICKS]
-    # Fill from whichever source has leftovers if one came up short
-    leftovers = gh[GH_PICKS:] + hn[TOP_N - GH_PICKS:]
-    leftovers.sort(key=lambda x: x["source"] == "GitHub", reverse=True)
-    chosen += leftovers[:TOP_N - len(chosen)]
+def pick(by_source, seen):
+    taken = set(seen)
+    fresh = {}
+    for name, items in by_source.items():
+        fresh[name] = []
+        for it in items:
+            keys = {it["url"], it.get("hn_url")} - {None}
+            if keys & taken:
+                continue
+            taken |= keys            # also drops a repo seen in two sources
+            fresh[name].append(it)
+    chosen = []
+    for name, quota in QUOTAS.items():
+        chosen += fresh.get(name, [])[:quota]
+    # Slots a short source left open go to the others' next-best items
+    for name, quota in QUOTAS.items():
+        for it in fresh.get(name, [])[quota:]:
+            if len(chosen) >= TOP_N:
+                break
+            chosen.append(it)
     return chosen[:TOP_N]
 
 
@@ -156,15 +377,15 @@ GENERIC_GAP = ("Check the issues and comments for unmet asks; candidate gaps: an
                "India-specific version (UPI, regional languages, INR pricing), a "
                "missing integration, or a port to another stack.")
 
-GAP_PROMPT = """You are helping a solo developer spot buildable gaps in new dev tools.
+GAP_PROMPT = """You are helping a solo developer spot buildable gaps in new dev tools, launches, papers and posts.
 
-Tool: {title}
+Item: {title}
 Source: {source} ({meta})
 Link: {url}
 Description: {desc}
 
 In 1-2 sentences, name ONE concrete, small thing the developer could ship within
-48 hours on top of or next to this tool. Prefer: an India-specific version
+48 hours on top of or next to this item. Prefer: an India-specific version
 (UPI, regional languages, INR pricing, Indian data sources), a missing
 integration, or a port to another language/stack. Be specific, no preamble,
 no hedging. Output only the suggestion."""
@@ -283,7 +504,8 @@ def render(items, errors):
         lines.append("")
     if errors:
         lines.append("---")
-        lines.append("Source errors: " + "; ".join(errors))
+        lines.append("Sources not included today:")
+        lines += [f"- {e}" for e in errors]
     lines.append("")
     lines.append(f"_{notes_status(len(items))}_")
     lines.append("")
@@ -296,20 +518,18 @@ def main():
     ap.add_argument("--out", help="write issue body to this file (default: stdout)")
     args = ap.parse_args()
 
-    errors, gh, hn = [], [], []
-    try:
-        gh = fetch_github()
-    except requests.RequestException as e:
-        errors.append(f"GitHub: {e}")
-    try:
-        hn = fetch_show_hn()
-    except requests.RequestException as e:
-        errors.append(f"HN: {e}")
-    if not gh and not hn:
-        print("error: both sources failed: " + "; ".join(errors), file=sys.stderr)
+    errors, by_source = [], {}
+    for name, fetch in SOURCES:
+        try:
+            by_source[name] = fetch()
+        except (requests.RequestException, ValueError, ET.ParseError) as e:
+            errors.append(f"{name}: {e}")
+            by_source[name] = []
+    if not any(by_source.values()):
+        print("error: every source failed: " + "; ".join(errors), file=sys.stderr)
         sys.exit(1)
 
-    items = pick(gh, hn, already_reported())
+    items = pick(by_source, already_reported())
     for it in items:
         it["gap"] = gap_for(it)
 

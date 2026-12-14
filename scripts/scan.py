@@ -7,8 +7,9 @@ Sources (each one is optional; a failing source is listed at the bottom):
   4. Vendor updates     OpenAI and Google blog feeds, plus releases of the
                         Anthropic SDK, Claude Code, MCP spec, OpenAI SDK and
                         Gemini CLI (last 7 days, not yet reported)
-  5. arXiv              today's cs.AI + cs.SE listing, filtered for dev topics
-  6. r/LocalLLaMA       top posts of the day (needs REDDIT_CLIENT_ID and
+  5. Hugging Face       trending models (what people are downloading and testing)
+  6. arXiv              today's cs.AI + cs.SE listing, filtered for dev topics
+  7. r/LocalLLaMA       top posts of the day (needs REDDIT_CLIENT_ID and
                         REDDIT_CLIENT_SECRET; Reddit blocks anonymous access)
 
 Picks the top 10, writes a "gap to build" note for each, and writes a
@@ -43,8 +44,8 @@ import requests
 TOP_N = 10
 # How many of the 10 each source gets. A source that comes up short (or fails)
 # leaves its slots to the others, in this order.
-QUOTAS = {"GitHub": 2, "GitHub Trending": 2, "Show HN": 2,
-          "Vendor": 2, "r/LocalLLaMA": 1, "arXiv": 1}
+QUOTAS = {"GitHub": 1, "GitHub Trending": 2, "Show HN": 2, "Vendor": 2,
+          "Hugging Face": 1, "r/LocalLLaMA": 1, "arXiv": 1}
 LOOKBACK_DAYS = 7
 NEWS_LOOKBACK_HOURS = 7 * 24   # vendor news; earlier Issues stop repeats
 HN_LOOKBACK_HOURS = 48
@@ -292,6 +293,32 @@ def fetch_arxiv():
     return items
 
 
+def fetch_huggingface():
+    r = requests.get("https://huggingface.co/api/models",
+                     params={"sort": "trendingScore", "limit": 30},
+                     headers=UA, timeout=TIMEOUT)
+    r.raise_for_status()
+    items = []
+    for m in r.json():
+        tags = m.get("tags") or []
+        # quantized repacks (GGUF etc.) repeat a base model that is already listed
+        if any(t.startswith("base_model:quantized:") for t in tags):
+            continue
+        name = m.get("id", "")
+        kind = m.get("pipeline_tag") or m.get("library_name") or "model"
+        items.append({
+            "source": "Hugging Face",
+            "title": name,
+            "url": f"https://huggingface.co/{name}",
+            "desc": "",
+            "meta": f"{kind}, {m.get('likes', 0)} likes, {m.get('downloads', 0)} downloads",
+            "score": m.get("trendingScore", 0),
+            "adult": "not-for-all-audiences" in tags or bool(ADULT_REPOS.search(name)),
+        })
+    items.sort(key=lambda x: x["score"], reverse=True)
+    return items
+
+
 def fetch_reddit():
     if not (REDDIT_ID and REDDIT_SECRET):
         raise ValueError("skipped, no REDDIT_CLIENT_ID / REDDIT_CLIENT_SECRET secrets")
@@ -326,6 +353,7 @@ SOURCES = [
     ("GitHub Trending", fetch_github_trending),
     ("Show HN", fetch_show_hn),
     ("Vendor", fetch_vendor),
+    ("Hugging Face", fetch_huggingface),
     ("r/LocalLLaMA", fetch_reddit),
     ("arXiv", fetch_arxiv),
 ]

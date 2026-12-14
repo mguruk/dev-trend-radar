@@ -11,7 +11,9 @@ Env vars:
   GITHUB_TOKEN        optional locally, set automatically in Actions
   GITHUB_REPOSITORY   set automatically in Actions; used to skip items
                       already reported in earlier radar issues
-  ANTHROPIC_API_KEY   optional; without it, gap notes use a generic line
+  ANTHROPIC_API_KEY   optional; AI gap notes via Claude
+  OPENAI_API_KEY      optional; AI gap notes via OpenAI (used if no Anthropic key)
+                      with neither key, gap notes use a generic line
 
 Usage:
   python scripts/scan.py --out issue.md
@@ -38,6 +40,8 @@ GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "")
 REPO = os.environ.get("GITHUB_REPOSITORY", "")
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 CLAUDE_MODEL = "claude-opus-5-5"
+OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
+OPENAI_MODEL = "gpt-6-luna"     # OpenAI's lowest-cost model
 
 
 def gh_headers():
@@ -192,34 +196,68 @@ def claude_gap(item):
     return text.strip() or None
 
 
+def openai_gap(item):
+    r = requests.post(
+        "https://api.openai.com/v1/chat/completions",
+        headers={"Authorization": f"Bearer {OPENAI_API_KEY}",
+                 "Content-Type": "application/json"},
+        json={
+            "model": OPENAI_MODEL,
+            "max_completion_tokens": 4000,   # covers reasoning + visible output
+            "reasoning_effort": "low",
+            "messages": [{"role": "user", "content": GAP_PROMPT.format(**item)}],
+        },
+        timeout=120,
+    )
+    r.raise_for_status()
+    choices = r.json().get("choices") or [{}]
+    return ((choices[0].get("message") or {}).get("content") or "").strip() or None
+
+
+# Which AI writes the notes: Anthropic if that key is set, else OpenAI, else none.
+if ANTHROPIC_API_KEY:
+    PROVIDER = ("Claude", CLAUDE_MODEL, claude_gap)
+elif OPENAI_API_KEY:
+    PROVIDER = ("OpenAI", OPENAI_MODEL, openai_gap)
+else:
+    PROVIDER = None
+
 # AI notes are used only while the key works. A missing key, or a key the API
 # rejects (invalid, revoked, no credit), switches to the generic line for the
 # rest of the run; the Issue footer says which mode was used.
-ai = {"enabled": bool(ANTHROPIC_API_KEY), "used": 0,
-      "reason": "" if ANTHROPIC_API_KEY else "no ANTHROPIC_API_KEY secret set"}
+ai = {"enabled": PROVIDER is not None, "used": 0,
+      "reason": "" if PROVIDER else "no ANTHROPIC_API_KEY or OPENAI_API_KEY secret set"}
+
+
+def key_rejected(resp):
+    if resp.status_code in (400, 401, 403):     # bad key, no credit, or no access
+        return True
+    # OpenAI reports an exhausted balance as 429 "insufficient_quota"
+    return resp.status_code == 429 and "insufficient_quota" in resp.text
 
 
 def gap_for(item):
     if ai["enabled"]:
+        name, _, call = PROVIDER
         try:
-            note = claude_gap(item)
+            note = call(item)
             if note:
                 ai["used"] += 1
                 return note
         except requests.HTTPError as e:
             code = e.response.status_code
-            print(f"warn: Claude call failed for {item['title']}: HTTP {code}", file=sys.stderr)
-            if code in (400, 401, 403):   # bad key, no credit, or no access: stop trying
+            print(f"warn: {name} call failed for {item['title']}: HTTP {code}", file=sys.stderr)
+            if key_rejected(e.response):
                 ai["enabled"] = False
-                ai["reason"] = f"API key rejected, HTTP {code}"
+                ai["reason"] = f"{name} API key rejected, HTTP {code}"
         except requests.RequestException as e:
-            print(f"warn: Claude call failed for {item['title']}: {e}", file=sys.stderr)
+            print(f"warn: {name} call failed for {item['title']}: {e}", file=sys.stderr)
     return GENERIC_GAP
 
 
 def notes_status(total):
     if ai["used"] == total and total:
-        return f"Gap notes: AI-written ({CLAUDE_MODEL})."
+        return f"Gap notes: AI-written ({PROVIDER[1]})."
     if ai["used"]:
         return f"Gap notes: AI-written for {ai['used']} of {total}; generic for the rest."
     return f"Gap notes: generic ({ai['reason'] or 'AI call failed'})."

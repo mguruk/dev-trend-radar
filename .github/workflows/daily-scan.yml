@@ -2,7 +2,11 @@ name: Daily Trend Scan
 
 on:
   schedule:
-    - cron: "30 3 * * *"   # 03:30 UTC = 09:00 IST
+    # GitHub sometimes delays or skips scheduled runs, so there are backups.
+    # A backup run stops early if today's Issue already exists.
+    - cron: "17 3 * * *"   # 03:17 UTC = 08:47 IST (main run)
+    - cron: "43 4 * * *"   # 04:43 UTC = 10:13 IST (backup)
+    - cron: "13 7 * * *"   # 07:13 UTC = 12:43 IST (backup)
   workflow_dispatch:
 
 # Explicit token scope so the job can open Issues.
@@ -14,16 +18,33 @@ jobs:
   scan:
     runs-on: ubuntu-latest
     steps:
+      - name: Skip if today's Issue already exists
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          title="Trend Radar: $(TZ=Asia/Kolkata date +%Y-%m-%d)"
+          found=$(gh issue list --label trend-radar --state all --search "\"$title\" in:title" --json title --jq "map(select(.title == \"$title\")) | length")
+          if [ "${{ github.event_name }}" = "schedule" ] && [ "${found:-0}" != "0" ]; then
+            echo "Today's Issue already exists, skipping."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/checkout@v7
+        if: steps.check.outputs.skip != 'true'
 
       - uses: actions/setup-python@v7
+        if: steps.check.outputs.skip != 'true'
         with:
           python-version: "3.12"
 
       - name: Install dependencies
+        if: steps.check.outputs.skip != 'true'
         run: pip install -r requirements.txt
 
       - name: Run scan
+        if: steps.check.outputs.skip != 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -33,6 +54,7 @@ jobs:
         run: python scripts/scan.py --out issue.md
 
       - name: Open issue
+        if: steps.check.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
